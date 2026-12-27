@@ -1,6 +1,5 @@
 (()=>{
 const d=document, ctx=()=>window.SillyTavern?.getContext()
-if(!ctx()?.chat){alert('请在 SillyTavern 加载完成后再打开拾页');return}
 if(d.querySelector('#shiyebook')){d.querySelector('#shiyebook').click();return}
 const make=(tag,parent,label,fn)=>{
  const el=d.createElement(tag);if(label)el.textContent=label
@@ -93,7 +92,7 @@ async function shelf(){
  }catch(e){alert('导入失败 '+e.message)}}
 }
 const open=make('button',d.body,'番外架',()=>{q='';return shelf()})
-open.id='shiyebook';open.style.cssText='position:fixed;right:0;bottom:21%;z-index:10000;background:#305448;color:#fff5df;border:1px solid #c8b89b;border-radius:12px 0 0 12px;padding:9px 6px;font:14px system-ui;cursor:pointer;writing-mode:vertical-rl;letter-spacing:3px'
+open.id='shiyebook';open.style.cssText='position:fixed;right:0;bottom:28%;z-index:2147483646;background:#305448;color:#fff5df;border:1px solid #c8b89b;border-radius:12px 0 0 12px;padding:9px 6px;font:14px system-ui;cursor:pointer;writing-mode:vertical-rl;letter-spacing:3px'
 function attach(row){
  const bar=row.querySelector('.mes_buttons')||row.querySelector('.mes_block')
  if(!bar)return
@@ -101,7 +100,7 @@ function attach(row){
  if(old?.onclick)return
  old?.remove()
  const btn=make('button',bar,'收藏',async()=>{
- const c=ctx(),id=row.getAttribute('mesid'),msg=c.chat[id],text=msg?.mes
+ const c=ctx();if(!c?.chat)return notify('酒馆尚未就绪，请稍后重试');const id=row.getAttribute('mesid'),msg=c.chat[id],text=msg?.mes
  if(!text?.trim()||row.querySelector('textarea.edit_textarea')||(typeof c.isGenerating==='function'?c.isGenerating():c.isGenerating))return notify('请等生成或编辑结束后再收藏')
  const source=[msg.name,c.chatId].filter(Boolean).join(' · ')
  const book={id:crypto.randomUUID(),source,text,title:text.trim().split('\n')[0].slice(0,32),time:Date.now()}
@@ -115,6 +114,23 @@ function attach(row){
 function scan(){d.querySelectorAll('#chat .mes[mesid]').forEach(attach)}
 let pending=false
 new MutationObserver(()=>{if(!pending){pending=true;requestAnimationFrame(()=>{pending=false;scan()})}}).observe(d.querySelector('#chat')||d.body,{childList:true,subtree:true})
+
+function entrances(){
+ for(const [selector,id] of [['#extensionsMenu','shiye-wand'],['#extensions_settings2, #extensions_settings','shiye-settings']]){
+ const parent=d.querySelector(selector)
+ if(!parent||d.getElementById(id))continue
+ const item=make('div',parent,'',()=>open.click())
+ item.id=id
+ item.className=id==='shiye-wand'?'list-group-item flex-container flexGap5':'menu_button menu_button_icon'
+ item.style.cssText='width:fit-content;cursor:pointer;align-items:center;gap:8px'
+ make('i',item).className='fa-solid fa-book-open'
+ make('span',item,'拾页 · 打开番外书架')
+ parent.prepend(item)
+ }
+}
+entrances()
+const menuObserver=new MutationObserver(entrances)
+menuObserver.observe(d.body,{childList:true,subtree:true})
 scan();notify('拾页已开启')
 })()
 
