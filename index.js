@@ -55,7 +55,30 @@ function cleanedBook(b){
  return {id:b.id,title,source:b.source,time:b.time,text}
 }
 const pref='shiye.sync.v2',prefix='shiye_v2_',bases=new Map()
-let account=localStorage.getItem(pref)||'',status='',busy=null
+let account='',status='',busy=null,compat=false,changed=false
+function previousAccount(){try{return localStorage.getItem(pref)||''}catch{return ''}}
+const preference=new Promise((ok,no)=>{
+ const r=indexedDB.open('shiyebook-preferences',1)
+ r.onupgradeneeded=()=>r.result.createObjectStore('prefs')
+ r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)
+})
+async function setting(value){
+ const base=await preference
+ return new Promise((ok,no)=>{
+  const t=base.transaction('prefs',value===undefined?'readonly':'readwrite'),s=t.objectStore('prefs')
+  const r=value===undefined?s.get(pref):s.put(value,pref)
+  t.oncomplete=()=>ok(value===undefined?r.result??previousAccount():value)
+  t.onabort=()=>no(t.error||Error('无法保存书架设置'))
+ })
+}
+const init=setting().then(v=>{account=v}).catch(()=>{account=previousAccount()})
+const signal=typeof BroadcastChannel==='function'?new BroadcastChannel('shiye-preferences'):null
+if(signal)signal.onmessage=()=>{changed=true}
+async function switchAccount(who){
+ await setting(who);account=who;changed=false
+ if(!who){status='';try{localStorage.removeItem(pref)}catch{}}
+ signal?.postMessage('changed')
+}
 const baseFor=who=>{
  if(!bases.has(who))bases.set(who,new Promise((ok,no)=>{
  const r=indexedDB.open('shiyebook-v1'+(who?':'+who:''),1)
@@ -81,7 +104,7 @@ async function request(url,data){
  const headers=ctx()?.getRequestHeaders?.()
  if(!headers)throw Error('酒馆未就绪或缺少请求接口')
  const r=await fetch(url,{headers,method:data?'POST':'GET',body:data?JSON.stringify(data):undefined,credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(20000)})
- if(!r.ok)throw Error('酒馆接口 '+url.split('/').pop().slice(0,12)+' 返回 '+r.status)
+ if(!r.ok)throw Object.assign(Error('酒馆接口 '+url.split('/').pop().slice(0,25)+' 返回 '+r.status),{code:r.status})
  return r
 }
 async function identity(){
@@ -90,7 +113,8 @@ async function identity(){
  return me.handle
 }
 async function verifyDevice(){
- if((localStorage.getItem(pref)||'')!==account){alert('其他页面已切换书架，请刷新后重试。');return false}
+ await init
+ if(changed||await setting()!==account){alert('其他页面已切换书架，请刷新后重试。');return false}
  if(!account)return true
  let current
  try{current=await identity()}catch{
@@ -99,22 +123,59 @@ async function verifyDevice(){
  if(current===account)return true
  if(modal.open)modal.close()
  if(confirm('账号已变，已阻止读写。要断开旧账号的同步并切回本机书架吗？旧缓存会保留。')){
-  localStorage.removeItem(pref);account='';status=''
+  await switchAccount('')
  }
  return false
 }
 function guard(who){
- if(!who||who!==account||who!==localStorage.getItem(pref))throw Error('账号或同步设置已变，请刷新')
+ if(!who||who!==account||changed)throw Error('账号或同步设置已变，请刷新')
 }
 async function check(who){
  guard(who)
- if(await identity()!==who)throw Error('酒馆账号已变，请关闭同步后重新开启')
+ if(await setting()!==who||await identity()!==who)throw Error('酒馆账号已变，请关闭同步后重新开启')
  guard(who)
 }
+const catalogName='shiye_catalog_v1.txt',catalogPath='user/files/'+catalogName
+const unavailable=e=>e.code===404||e.code===405||e.code===501
+async function catalog(){
+ let exists
+ try{
+  const result=await (await request('/api/files/verify',{urls:[catalogPath]})).json()
+  exists=result[catalogPath]
+  if(exists===false)return new Set()
+ }catch(e){if(!unavailable(e))throw e}
+ let payload
+ try{payload=await (await request('/'+catalogPath)).json()}
+ catch(e){if(e.code===404&&exists!==true)return new Set();throw e}
+ if(payload?.version!==1||!Array.isArray(payload.ids)||!payload.ids.every(id=>typeof id==='string'&&/^[a-f0-9-]{36}$/i.test(id)))throw Error('云端书架目录格式异常，已停止覆盖')
+ return new Set(payload.ids)
+}
 async function listing(){
- const files=await (await request('/api/files/list',{prefix})).json()
- if(!Array.isArray(files)||files.some(x=>typeof x!=='string'))throw Error('酒馆文件列表格式不兼容')
- return new Set(files.filter(x=>/^shiye_v2_[\da-f-]{36}\.txt$/i.test(x)).map(x=>x.slice(prefix.length,-4)))
+ if(!compat){
+  try{
+   const files=await (await request('/api/files/list',{prefix})).json()
+   if(!Array.isArray(files)||files.some(x=>typeof x!=='string'))throw Error('酒馆文件列表格式不兼容')
+   return new Set(files.filter(x=>/^shiye_v2_[\da-f-]{36}\.txt$/i.test(x)).map(x=>x.slice(prefix.length,-4)))
+  }catch(e){if(!unavailable(e))throw e;compat=true}
+ }
+ return catalog()
+}
+async function updateCatalog(who,add,remove=[]){
+ if(!compat)return
+ for(let attempt=0;attempt<3;attempt++){
+  await check(who)
+  const ids=await catalog()
+  let dirty=false
+  for(const id of add)if(!ids.has(id)){ids.add(id);dirty=true}
+  for(const id of remove)if(ids.delete(id))dirty=true
+  if(!dirty)return
+  guard(who)
+  const r=await (await request('/api/files/upload',{name:catalogName,data:encoded({version:1,ids:[...ids]})})).json()
+  if(![catalogPath,'/'+catalogPath].includes(r.path))throw Error('酒馆目录写入路径异常')
+  const saved=await catalog()
+  if([...ids].every(id=>saved.has(id))&&remove.every(id=>!saved.has(id)))return
+ }
+ throw Error('目录发生冲突，请稍后再同步')
 }
 function pathFor(id,path){
  const u=new URL(path||'/user/files/'+fileName(id),location.origin)
@@ -133,7 +194,7 @@ function encoded(data){
  for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192))
  return btoa(s)
 }
-async function pushBook(b,who){
+async function pushBook(b,who,queue){
  const {id,title,time,source,text}=b
  await check(who)
  const result=await (await request('/api/files/upload',{name:fileName(id),data:encoded({id,title,time,source,text})})).json()
@@ -141,6 +202,7 @@ async function pushBook(b,who){
  const saved=await fetchBook(id,result.path)
  if(saved.text!==text||saved.title!==title)throw Error('云端回读不一致')
  guard(who)
+ if(compat&&queue){queue.push(saved);return}
  await run(s=>s.put(saved),who)
 }
 async function syncAll(who,full){
@@ -148,11 +210,20 @@ async function syncAll(who,full){
  const ids=await listing(),local=await run(s=>s.getAll(),who),byId=new Map(local.map(b=>[b.id,b]))
  const known=new Map(local.map(b=>[b.text,b]))
  let missing=0
+ const added=[],stale=[]
  for(const id of ids){
   guard(who)
   const old=byId.get(id)
   if(old?.cloud&&!old.pending&&!old.missing&&!full)continue
-  const remote=await fetchBook(id,old?.cloud)
+  let remote
+  try{remote=await fetchBook(id,old?.cloud)}
+  catch(e){
+   if(!compat||e.code!==404)throw e
+   const key='user/files/'+fileName(id)
+   const verified=await (await request('/api/files/verify',{urls:[key]})).json()
+   if(verified[key]!==false)throw e
+   stale.push(id);ids.delete(id);continue
+  }
   guard(who)
   if(old&&old.text!==remote.text)throw Error('同一编号出现不同正文，已停止覆盖')
   if(old?.pending){
@@ -172,10 +243,15 @@ async function syncAll(who,full){
    if(!b.missing)await run(s=>s.put({...b,missing:true}),who)
    continue
   }
-  await pushBook(b,who)
+  await pushBook(b,who,added)
+ }
+ if(compat&&(added.length||stale.length)){
+  await updateCatalog(who,added.map(b=>b.id),stale)
+  guard(who)
+  await run(s=>{for(const b of added)s.put(b)},who)
  }
  guard(who)
- status=missing?missing+' 篇云端未找到，保留本机副本':'已同步 · '+new Date().toLocaleTimeString()
+ status=(missing?missing+' 篇云端未找到，保留本机副本':'已同步 · '+new Date().toLocaleTimeString())+(compat?' · 兼容模式':'')
 }
 async function sync(full=false){
  if(!account)return
@@ -265,7 +341,10 @@ function read(b){
   if(!confirm('从'+(remote?'当前酒馆云端和本机':'本机')+'删除书架里的《'+current.title+'》？不会修改聊天原文。'))return
   if(remote){
    await check(who)
+   const ids=await listing()
+   if(!ids.has(current.id))throw Error('云端目录已经变化，请刷新核对')
    await request('/api/files/delete',{path:pathFor(current.id,current.cloud).slice(1)})
+   await updateCatalog(who,[],[current.id])
    if((await listing()).has(current.id))throw Error('服务器未确认删除，已保留本机副本')
   }
   await run(s=>s.delete(current.id),who);await shelf()
@@ -274,7 +353,7 @@ function read(b){
 async function settings(){
  const [h,body,f]=frame('云同步')
  h.prepend(make('button',h,'‹ 书架',()=>shelf(false)))
- make('p',body,account?'同步账号 · '+account:'当前仅保存在此浏览器。')
+ make('p',body,(account?'同步账号 · '+account:'当前仅保存在此浏览器。')+' · v1.1.1')
  make('p',body,'打开后，新收藏的标题、正文、来源和时间会以明文存入当前酒馆服务器。管理员和共用同一账号的人可能看到。不会上传整段聊天，也不会发送给模型。')
  make('p',body,'另一台设备请登录同一台酒馆的同一账号，也开启一次。打开书架自动取回新增篇目，「同步」会重新核对标题和全部正文。')
  if(account){
@@ -292,7 +371,7 @@ async function settings(){
   })
   make('button',f,'关闭同步',async()=>{
    if(busy)await busy
-   localStorage.removeItem(pref);account='';status='';await shelf(false)
+   await switchAccount('');await shelf(false)
   })
  }else{
   make('button',f,'开启云同步',async e=>{
@@ -301,10 +380,10 @@ async function settings(){
     const who=await identity()
     await listing()
     if(!confirm('连接酒馆账号 '+who+' 的云端书架？之后新收藏会自动上传。旧收藏需另外选择复制。'))return
-    localStorage.setItem(pref,who);account=who;q=''
+    await switchAccount(who);q=''
     await shelf()
     if((await run(s=>s.count(),''))>0)alert('旧收藏还在本机。需要迁移时，点「云同步 → 复制旧收藏到云端」。')
-   }catch(err){alert('无法连接云端，未上传旧收藏。请确认酒馆支持账号和文件列表接口。\n'+err.message)}
+   }catch(err){alert('无法连接云端，未上传旧收藏。请保留本机数据。\n'+err.message)}
    finally{if(!account)settings()}
   })
  }
